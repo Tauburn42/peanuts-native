@@ -3421,6 +3421,18 @@ static int storage_able(const vka_img *im, VkFormat need) {
 // recording holds it (the present reads img unlocked): that binding stays unbound and the next one tries again. Caller holds g_tmu; no render pass open in cb
 // need: a view format the binding asks for (a texture view in another format of the same texel size, bound as a shader image): an image whose format list lacks it is remade
 // the same way, once the pair is learned (img_view_learn), so the view sees the image's bits in that format instead of reading as unbound
+// PEANUTS: a shader image binding (id_view with storage, write_tex for an image registration). A shader reads or writes a shader image in the texture's own pixels, which
+// the translator's scale code does not cover, so the image is marked and never scaled from then on (vka_resscale.inc rs_can_locked), and a scaled one is made 1x first. This
+// is what keeps a texture at 1x, not NVN's IMAGE flag: the flag is the intent the texture was made with, and some games set it on render targets no shader ever binds as an
+// image (Trails in the Sky 1st Chapter: every 1600x900 target of its scene pass has IMAGE | COMPRESSIBLE, so a flag check kept the whole pass at 1x). Not inside an open
+// pass (vka_tex_id_storage_pending ends it for a scaled image). 1 = the image may be bound (at 1x); 0 = it could not be made 1x now: the binding reads as unbound this once.
+// Caller holds g_tmu; self: the holds the caller itself has on im
+static int rs_storage_bind_locked(vka_img *im, VkCommandBuffer cb, int self) {
+    im->stor_bound = 1;
+    if (!im->rsc) return 1;
+    if (!cb || (cb == vka_rp_cb() && vka_rp_is_open()) || rs_set_locked(im, cb, 0, RS_WHY_STORAGE, self) <= 0) { vka_rs_st.skip++; return 0; }
+    return 1;
+}
 static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     int listed = !need || img_lists(im, need);
     if ((im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && listed) return 1;
@@ -3520,10 +3532,12 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
         pthread_mutex_unlock(&g_tmu);
     }
     // (img_storage_upgrade runs without nvn_pool_use: it copies image to image and never reads the storage)
+    int rs_unbound = 0;   // PEANUTS: an image registration of a scaled image that could not be made 1x now (rs_storage_bind_locked): the null view this once
+    if (im && e->img) { pthread_mutex_lock(&g_tmu); rs_unbound = !rs_storage_bind_locked(im, cb, 1); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
     if (im && e->img && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
-    VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL) : VK_NULL_HANDLE;   // PEANUTS
+    VkImageView view = (im && !rs_unbound && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL) : VK_NULL_HANDLE;   // PEANUTS (rs_unbound)
     if (!view) view = g_null_view;
     *serial = view != g_null_view && im ? im->serial : 0;
     pthread_mutex_lock(&g_tmu);
@@ -3746,6 +3760,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
         ovr = class_twin(vf.vk, want);
         if (!ovr || vf.kind > 2) { pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
     }
+    if (storage) { pthread_mutex_lock(&g_tmu); int ok = rs_storage_bind_locked(im, cb, 1); if (!ok) im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); if (!ok) return VK_NULL_HANDLE; }   // PEANUTS: a shader image is never scaled
     VkFormat need = storage ? img_view_learn_fmt(ovr ? ovr : vf.vk, im) : VK_FORMAT_UNDEFINED;   // (a storage view in a format the image's list lacks: learned, the image remade below)
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)
     if (!storage && im->m.size >= big_min()) { pthread_mutex_lock(&g_tmu); im->nsamp++; pthread_mutex_unlock(&g_tmu); }   // (DM_VK_BIGIMG_MB: bound for sampling)

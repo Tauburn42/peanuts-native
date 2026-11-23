@@ -1598,21 +1598,31 @@ static VkBufferView tbuf_view(const vka_shader *sh, int tid, const vka_res *r, i
 // One stage's results as descriptor writes. 0 = the draw cannot run (logged)
 // PEANUTS begin: resolution scale: the translated shaders' own scale code (Ryujinx's, vka_resscale.inc) reads the support buffer. render_scale[0] divides gl_FragCoord.xy
 // in a pixel shader: the factor in a pass over scaled targets, so the shader goes on seeing the game's pixels. render_scale[1 + i] scales the integer coordinates of a
-// fetch from the stage's i-th plain 2D texture (and unscales its size query): the library does not say which binding i is, so every entry gets the factor when all the
-// stage's plain 2D textures are scaled images and stays 1 when none is (rs_fetch_fix makes it one or the other); negative in a pixel shader whose pass and textures are
+// fetch from the stage's i-th plain 2D texture (and unscales its size query). The library does not say which binding i is; the shader's own SPIR-V does, read when it is
+// made (vka_shader.rs_ix, vka_resscale.h vkrs_spv_index_map), and then each entry gets its texture's factor, 1 for a texture at 1x. A shader whose map cannot be read
+// keeps one factor: every entry gets it when all the stage's plain 2D textures are scaled images and stays 1 when none is (rs_fetch_fix makes it one or the other); negative in a pixel shader whose pass and textures are
 // one size, which makes the helper fetch the pixel's own texel instead of every other one. Only shaders that read those entries are looked at (vka_shader.rs_fetch)
-static struct { uint8_t tx; uint32_t w, h; } g_rsx[VKA_NSTAGE];   // per stage, from rs_fetch_fix: its fetched 2D textures are scaled images, and their size when they have one size
+static struct { uint8_t tx; uint32_t w, h;   // per stage, from rs_fetch_fix: its fetched 2D textures are scaled images, and their size when they have one size
+                uint8_t per; uint8_t ixs[VKRS_IX_MAX]; uint32_t ixw[VKRS_IX_MAX], ixh[VKRS_IX_MAX]; } g_rsx[VKA_NSTAGE];   // or, for a shader with a texture map (vka_shader.rs_ix): entry by entry, scaled and its image's size
 static int rs_support(const vka_dstate *d, int st, const vka_shader *sh, VkDescriptorBufferInfo *bi) {   // 1 = *bi is a support buffer with the scale in it
     float f = vka_rs_q / 4.0f, rs0 = st == 1 && R.on && R.rsc ? f : 1.0f, v = 0;
     if (g_rsx[st].tx) v = st == 1 && rs0 != 1.0f && g_rsx[st].w == R.full_w && g_rsx[st].h == R.full_h ? -f : f;
-    if (rs0 == 1.0f && !v) return 0;
+    int per = g_rsx[st].per;   // each entry its own texture's factor (rs_fetch_fix with the shader's texture map)
+    if (rs0 == 1.0f && !v && !per) return 0;
     int alpha = st == 1 && (sh->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS; uint32_t ref = 0;
     if (alpha) memcpy(&ref, &d->alpha_ref, 4);   // word 0: the alpha test's reference, as below
-    if (g_drv_memo && g_sm_rs.valid && g_sm_rs.alpha == alpha && g_sm_rs.ref == ref && g_sm_rs.rs0 == rs0 && g_sm_rs.v == v) { *bi = (VkDescriptorBufferInfo){g_sm_rs.s.buf, g_sm_rs.s.off, VKA_SUPPORT_SIZE}; return 1; }
+    if (!per && g_drv_memo && g_sm_rs.valid && g_sm_rs.alpha == alpha && g_sm_rs.ref == ref && g_sm_rs.rs0 == rs0 && g_sm_rs.v == v) { *bi = (VkDescriptorBufferInfo){g_sm_rs.s.buf, g_sm_rs.s.off, VKA_SUPPORT_SIZE}; return 1; }
     vka_span s; if (!vka_scratch(VKA_SUPPORT_SIZE, V.ub_align, &s)) return 0;
     memcpy(s.ptr, g_support.ptr, VKA_SUPPORT_SIZE); if (alpha) memcpy(s.ptr, &ref, 4);
     memcpy(s.ptr + 192, &rs0, 4);
     if (v != 0) for (int i = 1; i < 73; i++) memcpy(s.ptr + 192 + 16 * i, &v, 4);
+    if (per) {   // (the others keep the support buffer's 1)
+        for (int i = 0; i < VKRS_IX_MAX; i++) if (g_rsx[st].ixs[i]) {
+            float x = st == 1 && rs0 != 1.0f && g_rsx[st].ixw[i] == R.full_w && g_rsx[st].ixh[i] == R.full_h ? -f : f;
+            memcpy(s.ptr + 192 + 16 * (1 + i), &x, 4);
+        }
+        g_sm_rs.valid = 0; *bi = (VkDescriptorBufferInfo){s.buf, s.off, VKA_SUPPORT_SIZE}; return 1;   // (not kept for the next draw: its entries are this draw's)
+    }
     g_sm_rs.valid = 1; g_sm_rs.alpha = alpha; g_sm_rs.ref = ref; g_sm_rs.rs0 = rs0; g_sm_rs.v = v; g_sm_rs.s = s;
     *bi = (VkDescriptorBufferInfo){s.buf, s.off, VKA_SUPPORT_SIZE};
     return 1;
@@ -1883,12 +1893,25 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     return sets_push(lay, bp, any_pool);
 }
 // PEANUTS begin: resolution scale: the stages of this draw or dispatch whose shader fetches by pixel (vka_shader.rs_fetch): their plain 2D textures (not arrays, not
-// multisampled) are all scaled images or none is, for rs_support's one factor. A mix scales the scaled ones down for good (RS_WHY_FETCH_MIX), outside any pass.
+// multisampled) are all scaled images or none is, for rs_support's one factor. A mix scales the scaled ones down for good (RS_WHY_FETCH_MIX), outside any pass. A shader
+// with a texture map (vka_shader.rs_ix) takes a mix as it is: each entry is given its own texture's factor
 // After make_images (every image exists), from the walk
 static void rs_fetch_fix(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
     for (int st = 0; st < VKA_NSTAGE; st++) {
         const vka_shader *s = sh[st]; if (!s || !s->rs_fetch || (st == 1 && d->rast_discard)) continue;
         const vka_res *r = g_wk.r[st]; int n = g_wk.n[st], ns = 0, nu = 0, same = 1, mixed = 0; uint32_t w = 0, h = 0;
+        if (s->rs_nix >= 0) {   // the shader's texture map (vka_resscale.h vkrs_spv_index_map): each entry its own texture's factor, scaled and unscaled textures together
+            for (int i = 0; i < n; i++) {
+                if (r[i].what != VKA_R_TEX || !r[i].tid || (r[i].dim & (DMSH_VK_DIM_MASK | DMSH_VK_DIM_ARRAY | DMSH_VK_DIM_MS)) != 1) continue;
+                int k = 0; while (k < s->rs_nix && s->rs_ix[k].binding != r[i].binding) k++;
+                if (k == s->rs_nix || s->rs_ix[k].index >= VKRS_IX_MAX) continue;   // (sampled only: no entry)
+                vka_img *im = vka_tex_id_img(r[i].tid, g_cb); if (!im) continue;
+                if (im->rsc) { uint8_t x = s->rs_ix[k].index; g_rsx[st].ixs[x] = 1; g_rsx[st].ixw[x] = im->w; g_rsx[st].ixh[x] = im->h; ns++; } else nu++;
+            }
+            if (ns) g_rsx[st].per = 1;
+            if (ns && nu) vka_rs_st.fd_mixed++; else if (ns) vka_rs_st.fd_all++; else vka_rs_st.fd_none++;
+            continue;
+        }
         for (int pass = 0; pass < 2; pass++) {
             ns = nu = 0; same = 1; w = h = 0;
             for (int i = 0; i < n; i++) {

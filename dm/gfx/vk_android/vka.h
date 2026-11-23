@@ -327,6 +327,7 @@ typedef struct vka_img {
     // PEANUTS: resolution scale (vka_resscale.inc): rsc: its VkImage is DM_RES_SCALE times the texture's size (w, h are the image's, d.width / d.height the texture's);
     // rs_no: it is not to be scaled (what it is, or its shape was denied): not asked again
     uint8_t rsc, rs_no;
+    uint8_t stor_bound;   // PEANUTS: bound as a shader image at least once (vka_tex.c rs_storage_bind_locked): read or written in the texture's pixels, so never scaled (DM_RES_SCALE)
     // PEANUTS: region writes queued for it and not yet copied (vka_tex.c mtl_tex_write_region; each holds a reference): it is not evicted meanwhile, and a pool drop
     // takes them back (rw_cancel_locked), since both give the image up whatever its reference count says
     uint32_t rw_pend;
@@ -351,10 +352,11 @@ typedef struct {
     uint64_t pass_s, pass_1, pass_forced;            // passes over scaled targets; over targets at 1x; of those, ones with a target that could have been scaled
     uint64_t fd_all, fd_none, fd_mixed;              // draws and dispatches of a shader that fetches by pixel: all its 2D textures scaled, none, some
     uint64_t deny_full;
+    uint64_t no_said;                                // images said to be unscalable, with why (the first 16 of more than 64x64)
     uint64_t ctx_key;                                // the shader of the draw being recorded, for a scale-down's log line
 } vka_rs_stat;
 extern vka_rs_stat vka_rs_st;
-extern _Atomic uint32_t vka_rs_sh[3];   // shaders made while the scale is on: all, with the fetch helper, with a pixel fetch or size query and no helper (vka_shader.c)
+extern _Atomic uint32_t vka_rs_sh[4];   // shaders made while the scale is on: all, with the fetch helper, with a pixel fetch or size query and no helper, with the helper and no texture map (vka_shader.c)
 extern pthread_mutex_t vka_rs_mu;       // a holder outside the recording thread reads a held image's size, scale and handle under it; a change of scale only tries it
 void vka_rs_init(void);
 int vka_tex_rs_can(vka_img *im);                                  // im could be scaled now
@@ -519,6 +521,8 @@ typedef struct vka_shader {
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
     uint8_t rs_fetch;                   // PEANUTS: it reads the support buffer's render_scale[1 + i] (a fetch by pixel or a size query of a 2D texture: vka_resscale.h vkrs_spv_scan), read only while DM_RES_SCALE is on
+    int8_t rs_nix;                      // PEANUTS: its scale entries' textures (vka_resscale.h vkrs_spv_index_map): the number of rs_ix pairs, -1 when they cannot be told (one factor for all)
+    struct { uint16_t binding; uint8_t index; } rs_ix[24];   // PEANUTS: binding in set 0 → render_scale[1 + index]
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)

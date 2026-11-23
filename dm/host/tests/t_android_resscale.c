@@ -158,8 +158,73 @@ static void t_scan(void) {
     CHECK(vkrs_spv_scan(m.w, m.n, 130) == 0, "ids past the bound");
 }
 
+// The texture map (vkrs_spv_index_map): a helper function H(value, index) reading render_scale[1 + index], as the translator's helpers are; calls of it with constant
+// indices whose results feed fetch coordinates (directly or through a construct) or whose value is a component of a size query
+enum { V_T2 = 140, FT, H, HV, HI, HL, HX, HA, MF, ML };
+static void helper(mod *m, int swap) {   // H: IAdd(1, index) (swap: IAdd(index, 1)) into the access chain of render_scale
+    op(m, 71, 3, (uint32_t)V_T2, 33u, 9u); op(m, 71, 3, (uint32_t)V_T2, 34u, 0u); op(m, 59, 3, (uint32_t)T_PSIMG2D, (uint32_t)V_T2, 0u);
+    op(m, 54, 4, (uint32_t)T_INT, (uint32_t)H, 0u, (uint32_t)FT); op(m, 55, 2, (uint32_t)T_INT, (uint32_t)HV); op(m, 55, 2, (uint32_t)T_INT, (uint32_t)HI); op(m, 248, 1, (uint32_t)HL);
+    if (swap) op(m, 128, 4, (uint32_t)T_INT, (uint32_t)HX, (uint32_t)HI, (uint32_t)C_1); else op(m, 128, 4, (uint32_t)T_INT, (uint32_t)HX, (uint32_t)C_1, (uint32_t)HI);
+    op(m, 65, 5, (uint32_t)T_PF, (uint32_t)HA, (uint32_t)V_SUP, (uint32_t)C_5, (uint32_t)HX); op(m, 254, 1, (uint32_t)HV); op(m, 56, 0);
+    op(m, 54, 4, (uint32_t)T_INT, (uint32_t)MF, 0u, (uint32_t)FT); op(m, 248, 1, (uint32_t)ML);
+}
+// A fetch from var whose coordinate is the call H(value, ix) (through a construct when cc), from ids id0..id0+5
+static void call_fetch(mod *m, uint32_t var, uint32_t ix, int cc, uint32_t id0) {
+    op(m, 61, 3, (uint32_t)T_SIMG2D, id0, var); op(m, 100, 3, (uint32_t)T_IMG2D, id0 + 1, id0);
+    op(m, 57, 5, (uint32_t)T_INT, id0 + 2, (uint32_t)H, (uint32_t)C_4, ix);
+    if (cc) op(m, 80, 4, (uint32_t)T_INT, id0 + 3, (uint32_t)C_0, id0 + 2);
+    op(m, 95, 4, (uint32_t)T_FLOAT, id0 + 4, id0 + 1, cc ? id0 + 3 : id0 + 2);
+}
+// A size query of var whose component goes through H(component, ix)
+static void call_size(mod *m, uint32_t var, uint32_t ix, uint32_t id0) {
+    op(m, 61, 3, (uint32_t)T_SIMG2D, id0, var); op(m, 100, 3, (uint32_t)T_IMG2D, id0 + 1, id0);
+    op(m, 103, 4, (uint32_t)T_INT, id0 + 2, id0 + 1, (uint32_t)C_0); op(m, 81, 4, (uint32_t)T_INT, id0 + 3, id0 + 2, 0u);
+    op(m, 57, 5, (uint32_t)T_INT, id0 + 4, (uint32_t)H, id0 + 3, ix);
+}
+static int has(const vkrs_ix *ix, int n, uint32_t b, uint32_t i) { for (int k = 0; k < n; k++) if (ix[k].binding == b && ix[k].index == i) return 1; return 0; }
+static void t_index_map(void) {
+    mod m; vkrs_ix ix[8]; int n;
+    CHECK(vkrs_spv_index_map(NULL, 0, 0, ix, 8) == -1 && vkrs_spv_index_map((const uint32_t[]){1, 2, 3, 4, 5, 6}, 6, 0, ix, 8) == -1, "no module");
+    base(&m, 130, 0);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == 0, "no helper: no pairs");
+    for (int swap = 0; swap < 2; swap++) {
+        base(&m, 130, 0); helper(&m, swap); call_fetch(&m, V_TEX, C_0, 1, 160); call_fetch(&m, V_T2, C_1, 0, 170); call_size(&m, V_T2, C_1, 180);
+        n = vkrs_spv_index_map(m.w, m.n, 130, ix, 8);
+        CHECK(n == 2 && has(ix, n, 7, 0) && has(ix, n, 9, 1), "two textures, index 0 through a construct and 1 directly and by a size query (swap %d): n %d", swap, n);
+    }
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); call_size(&m, V_TEX, C_0, 170);
+    n = vkrs_spv_index_map(m.w, m.n, 130, ix, 8);
+    CHECK(n == 1 && has(ix, n, 7, 0), "the same texture and index twice is one pair: n %d", n);
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); call_fetch(&m, V_T2, C_0, 1, 170);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "two textures with one index: unknown");
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); call_fetch(&m, V_TEX, C_1, 1, 170);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "one texture with two indices: unknown");
+    base(&m, 130, 0); helper(&m, 0); call_size(&m, V_TEX, 183, 180);   // the index is the size component itself: no constant
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "an index that is no constant: unknown");
+    base(&m, 130, 0); helper(&m, 0); op(&m, 57, 5, (uint32_t)T_INT, 160u, (uint32_t)H, (uint32_t)C_4, (uint32_t)C_0);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "a call whose texture is not found: unknown");
+    base(&m, 130, 0); helper(&m, 0); op(&m, 65, 4, (uint32_t)T_PSIMG2D, 159u, (uint32_t)V_ARR, (uint32_t)C_1); call_fetch(&m, 159, C_0, 1, 160);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "a texture of an array: unknown");
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 131, ix, 8) == 0, "another support binding: H is no helper, no pairs");
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); call_fetch(&m, V_T2, C_1, 0, 170);
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 1) == -1, "more pairs than max: unknown");
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); m.w[3] = 150;   // ids past the bound (the sanitizers check nothing is read out of range)
+    CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "ids past the bound: unknown");
+}
+
+// Which format kinds count as colour (scaled when the device can blit them), and which change of scale is blitted linearly: integer colour is colour (a G-buffer's
+// uint targets share a pass with its depth, so excluding them kept the whole pass at 1x: Trails in the Sky 1st Chapter), but its values are never blended
+static void t_kinds(void) {
+    CHECK(vkrs_colour_kind(0) && vkrs_colour_kind(1) && vkrs_colour_kind(2), "float / normalized, uint and sint are colour");
+    CHECK(!vkrs_colour_kind(3) && !vkrs_colour_kind(4) && !vkrs_colour_kind(5) && !vkrs_colour_kind(-1) && !vkrs_colour_kind(6), "depth, stencil and others are not");
+    CHECK(vkrs_blit_linear(0, 1), "float colour with linear filtering: linear");
+    CHECK(!vkrs_blit_linear(0, 0), "float colour without linear filtering: nearest");
+    for (int k = 1; k <= 5; k++) CHECK(!vkrs_blit_linear(k, 1) && !vkrs_blit_linear(k, 0), "kind %d: always nearest, even if the device reported linear filtering", k);
+}
+
 int main(void) {
-    t_parse(); t_dim(); t_px(); t_tile(); t_region(); t_deny(); t_scan();
+    t_parse(); t_dim(); t_px(); t_tile(); t_region(); t_deny(); t_scan(); t_kinds(); t_index_map();
     if (fails) { printf("t_android_resscale: %d FAILED\n", fails); return 1; }
     printf("t_android_resscale: ok\n");
     return 0;

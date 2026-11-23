@@ -46,6 +46,14 @@ static inline int vkrs_region(int32_t *off, int32_t *len, uint32_t side, uint32_
 // The bytes a scaled image takes for one that takes `bytes` at 1x (an estimate before it is made: the memory limit's question)
 static inline uint64_t vkrs_bytes(uint64_t bytes, uint32_t q) { return bytes * q * q / 16; }
 
+// Format kinds (vka.h vka_fmt.kind: 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil). Colour of any kind can be scaled when the device
+// can blit the format: integer colour too, as G-buffers keep material or normal data in integer targets beside the depth of the same pass (Trails in the Sky 1st
+// Chapter: R8G8B8A8_UINT and R16G16B16A16_UINT at 1600x900), and a pass is scaled only when all its targets are. A shader reads an integer texture by texel fetch,
+// which the translator's scale code covers like any plain 2D fetch (render_scale[1 + i]). A change of scale blits linearly only a float / normalized colour format
+// with linear filtering; integer values (and depth) are never blended, so they are blitted nearest
+static inline int vkrs_colour_kind(int kind) { return kind >= 0 && kind <= 2; }
+static inline int vkrs_blit_linear(int kind, int filter_linear) { return kind == 0 && filter_linear; }
+
 // Shapes that are not scaled again: a texture of this size, format and flags was scaled and then used in a way a scaled image does not take (vka_resscale.inc
 // rs_set_locked's reasons), so the next image of that shape is made at 1x and nothing changes scale back and forth. For the run; a full table denies nothing new
 // (the images then keep changing when the use comes again, each change logged)
@@ -101,5 +109,97 @@ static inline unsigned vkrs_spv_scan(const uint32_t *w, size_t nw, uint32_t bind
     #undef VKRS_OK
     free(id);
     return out;
+}
+
+// Which texture each scale entry of a module belongs to. The translator's helpers (HelperFunctionManager.cs: the texel fetch scale and the size query unscale) are
+// functions with the texture's scale index as a parameter, reading render_scale[1 + index]; each fetch by pixel or size query of a plain 2D texture calls one with that
+// index as a constant. Followed back: a fetch helper's result into the coordinate of an OpImageFetch / OpImageRead (directly or through an OpCompositeConstruct), a size
+// helper's value from an OpCompositeExtract of an OpImageQuerySize(Lod), the image to its variable's binding in set 0. With the map the host fills each entry with its
+// own texture's factor, so a draw may fetch from scaled and unscaled textures together (a lighting pass reading a scaled G-buffer beside a lookup texture: Trails in the
+// Sky 1st Chapter); without it every entry gets one factor (vka_draw.c rs_fetch_fix). Returns the number of pairs written to out (0: no helper call), or -1 when the
+// module's entries cannot all be told: a helper call whose index is no constant or whose texture is not found this way, a binding with two indices or an index with two
+// bindings, more pairs than max. sup: the support buffer's binding in set 0
+typedef struct { uint32_t binding, index; } vkrs_ix;
+enum { VKRS_IX_MAX = 72 };   // render_scale[1 .. 72]
+static inline int vkrs_spv_index_map(const uint32_t *w, size_t nw, uint32_t sup, vkrs_ix *out, int max) {
+    if (nw < 5 || w[0] != 0x07230203u || max < 0) return -1;
+    uint32_t bound = w[3]; if (!bound || bound > (1u << 22)) return -1;
+    typedef struct { uint32_t def, cv, bind, pfn, coord_img; uint8_t isc, hasb, set1, pk, helper; } vkrs_d;   // def: the word of the instruction that makes the id (+1)
+    vkrs_d *id = (vkrs_d *)calloc(bound, sizeof *id); if (!id) return -1;
+    #define VKRS_OK(x) ((x) < bound)
+    int n = 0, bad = 0; uint32_t cur = 0; uint8_t k = 0;
+    // Pass 1: constants, decorations, definitions, function parameters, and the helpers (a function whose access chain into render_scale takes 1 + one of its parameters)
+    for (size_t p = 5; p < nw;) {
+        uint32_t op = w[p] & 0xffff, c = w[p] >> 16; const uint32_t *a = w + p + 1;
+        if (!c || p + c > nw) { bad = 1; break; }
+        switch (op) {
+        case 71: if (c >= 4 && VKRS_OK(a[0])) { if (a[1] == 33) { id[a[0]].bind = a[2]; id[a[0]].hasb = 1; } else if (a[1] == 34) id[a[0]].set1 = (uint8_t)(a[2] < 254 ? a[2] + 1 : 255); } break;
+        case 43: if (c == 4 && VKRS_OK(a[1])) { id[a[1]].cv = a[2]; id[a[1]].isc = 1; } break;
+        case 54: if (c >= 3 && VKRS_OK(a[1])) { cur = a[1]; k = 0; } break;                                                   // OpFunction
+        case 55: if (c >= 3 && VKRS_OK(a[1])) { id[a[1]].pfn = cur; id[a[1]].pk = (uint8_t)(k < 254 ? ++k : 255); } break;  // OpFunctionParameter: its ordinal + 1
+        case 56: cur = 0; break;
+        case 65: case 66:
+            if (c >= 6 && cur && VKRS_OK(a[2]) && VKRS_OK(a[3]) && VKRS_OK(a[4]) && id[a[2]].hasb && id[a[2]].bind == sup && id[a[2]].set1 <= 1 && id[a[3]].isc && id[a[3]].cv == VKRS_RENDER_SCALE_MEMBER
+                && id[a[4]].def) {
+                const uint32_t *x = w + id[a[4]].def;   // the index: OpIAdd of the constant 1 and a parameter of this function
+                if ((x[0] & 0xffff) == 128 && (x[0] >> 16) == 5 && VKRS_OK(x[3]) && VKRS_OK(x[4])) {
+                    uint32_t q = id[x[3]].isc && id[x[3]].cv == 1 ? x[4] : id[x[4]].isc && id[x[4]].cv == 1 ? x[3] : 0;
+                    if (q && id[q].pfn == cur && id[q].pk && id[q].pk < 255) { if (id[cur].helper && id[cur].helper != id[q].pk) bad = 1; id[cur].helper = id[q].pk; }
+                }
+            }
+            break;
+        default: break;
+        }
+        switch (op) {   // (the ops whose result id is their second operand, of those followed here)
+        case 43: case 54: case 55: case 57: case 59: case 61: case 65: case 66: case 80: case 81: case 83: case 86: case 95: case 98: case 100: case 103: case 104: case 128:
+            if (c >= 3 && VKRS_OK(a[1])) id[a[1]].def = (uint32_t)p;
+            break;
+        default: break;
+        }
+        p += c;
+    }
+    // An image to its variable's binding + 1 (0: not a set 0 variable reached through loads, OpImage, OpSampledImage, OpCopyObject)
+    #define VKRS_TRACE(img, res) do { uint32_t t_ = (img); (res) = 0; for (int s_ = 0; s_ < 8 && VKRS_OK(t_) && id[t_].def; s_++) { const uint32_t *y_ = w + id[t_].def; uint32_t o_ = y_[0] & 0xffff; \
+        if (o_ == 59) { if (id[t_].hasb && id[t_].set1 <= 1 && id[t_].bind < UINT32_MAX) (res) = id[t_].bind + 1; break; } \
+        if ((o_ == 61 || o_ == 100 || o_ == 86 || o_ == 83) && (y_[0] >> 16) >= 4) t_ = y_[3]; else break; } } while (0)
+    // Pass 2: the coordinates of each fetch and image read, with the binding of its image
+    for (size_t p = 5; p < nw && !bad;) {
+        uint32_t op = w[p] & 0xffff, c = w[p] >> 16; const uint32_t *a = w + p + 1;
+        if ((op == 95 || op == 98) && c >= 5 && VKRS_OK(a[3])) {
+            uint32_t b; VKRS_TRACE(a[2], b);
+            uint32_t cs[16], nc = 0; cs[nc++] = a[3];
+            if (id[a[3]].def && (w[id[a[3]].def] & 0xffff) == 80) { const uint32_t *y = w + id[a[3]].def; for (uint32_t j = 3; j < (y[0] >> 16) && nc < 16; j++) cs[nc++] = y[j]; }   // OpCompositeConstruct
+            for (uint32_t j = 0; j < nc; j++) if (VKRS_OK(cs[j])) { if (id[cs[j]].coord_img && id[cs[j]].coord_img != (b ? b : UINT32_MAX)) id[cs[j]].coord_img = UINT32_MAX; else id[cs[j]].coord_img = b ? b : UINT32_MAX; }
+        }
+        p += c;
+    }
+    // Pass 3: each helper call, its constant index, and the texture it is for
+    for (size_t p = 5; p < nw && !bad;) {
+        uint32_t op = w[p] & 0xffff, c = w[p] >> 16; const uint32_t *a = w + p + 1;
+        if (op == 57 && c >= 4 && VKRS_OK(a[2]) && id[a[2]].helper) {
+            uint32_t j = id[a[2]].helper - 1u;   // the index parameter
+            if (!VKRS_OK(a[1])) { bad = 1; break; }   // (a result past the module's bound: a damaged module)
+            if (c < 4 + j + 1 || !VKRS_OK(a[3 + j]) || !id[a[3 + j]].isc || id[a[3 + j]].cv >= VKRS_IX_MAX) { bad = 1; break; }
+            uint32_t ix = id[a[3 + j]].cv, b = 0;
+            if (id[a[1]].coord_img && id[a[1]].coord_img != UINT32_MAX) b = id[a[1]].coord_img;                      // a fetch helper: its result is a fetch's coordinate
+            else if (!id[a[1]].coord_img && VKRS_OK(a[3]) && id[a[3]].def && (w[id[a[3]].def] & 0xffff) == 81) {     // a size helper: its value is a component of a size query
+                const uint32_t *y = w + id[a[3]].def;
+                if ((y[0] >> 16) >= 4 && VKRS_OK(y[3]) && id[y[3]].def) { const uint32_t *z = w + id[y[3]].def; uint32_t zo = z[0] & 0xffff; if ((zo == 103 || zo == 104) && (z[0] >> 16) >= 4) VKRS_TRACE(z[3], b); }
+            }
+            if (!b) { bad = 1; break; }
+            int seen = 0;
+            for (int i = 0; i < n; i++) {
+                if (out[i].binding == b - 1 && out[i].index == ix) { seen = 1; break; }
+                if (out[i].binding == b - 1 || out[i].index == ix) { bad = 1; break; }
+            }
+            if (bad) break;
+            if (!seen) { if (n == max) { bad = 1; break; } out[n++] = (vkrs_ix){b - 1, ix}; }
+        }
+        p += c;
+    }
+    #undef VKRS_TRACE
+    #undef VKRS_OK
+    free(id);
+    return bad ? -1 : n;
 }
 #endif

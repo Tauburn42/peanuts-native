@@ -16,3 +16,7 @@ Frame rate: the game steps by elapsed time. A two-second walk ends at the same p
 First launch: `vk_prewarm.bin` holds the pipeline keys of a Turnip run. With it a cold start prepares the shader parts of 1,271 programs in about 8 seconds, and the first scenes draw without pipelines made late; the next start takes about 1 second.
 
 System driver: the stock Qualcomm driver starts the game and draws the title screen, menus and HUD, but the 3D field stays black, also on a second start. Use Turnip.
+
+## Found on this game
+
+- [Resolution scale kept a G-buffer pass at 1x](../../../docs/reference/rendering.md#resolution-scale-kept-a-g-buffer-pass-at-1x-android): the scene pass draws seven 1600x900 targets with `IMAGE | COMPRESSIBLE`, two of them integer (R8G8B8A8_UINT, R16G16B16A16_UINT), and its lighting shaders read them beside unscaled textures, so Resolution scale left the 3D picture at 1600x900 (resolved: on the Thor with Turnip, 1.5x renders the scene at 2400x1350 and holds 60 fps in the field, GPU p95 15 ms against 12 ms at 1x; 2x renders 3200x1800 at about twice the GPU time, below 60 fps; 1x stays the default).
