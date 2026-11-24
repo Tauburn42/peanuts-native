@@ -48,7 +48,7 @@ static inline uint64_t vkrs_bytes(uint64_t bytes, uint32_t q) { return bytes * q
 
 // Format kinds (vka.h vka_fmt.kind: 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil). Colour of any kind can be scaled when the device
 // can blit the format: integer colour too, as G-buffers keep material or normal data in integer targets beside the depth of the same pass (Trails in the Sky 1st
-// Chapter: R8G8B8A8_UINT and R16G16B16A16_UINT at 1600x900), and a pass is scaled only when all its targets are. A shader reads an integer texture by texel fetch,
+// Chapter: R8G8B8A8_UINT and R16G16_UINT at 1600x900), and a pass is scaled only when all its targets are. A shader reads an integer texture by texel fetch,
 // which the translator's scale code covers like any plain 2D fetch (render_scale[1 + i]). A change of scale blits linearly only a float / normalized colour format
 // with linear filtering; integer values (and depth) are never blended, so they are blitted nearest
 static inline int vkrs_colour_kind(int kind) { return kind >= 0 && kind <= 2; }

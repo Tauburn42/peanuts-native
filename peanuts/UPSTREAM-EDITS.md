@@ -2796,3 +2796,23 @@ Left as they were: the hunks the check also flags that were unmarked before 0.1.
 `dm/games/0100A6301214E000/game.tsv`, `dm/games/game.py`, `hle_nvn.c` `nvnWindowGetPresentInterval`, `vka_tex.c` (one line), `dm/host/dm.h`,
 `hle_fpslock.c` `limit_raw`, `loader.c` (two lines), `dm/host/tests/t_android_smap.c`, `dm/tools/docs_patches.py`, and the tests `test_android_soc.py`,
 `test_fpslocker_plan.py`, `test_game_profile.py`, `test_option_patch.py`, `test_vka_tex_registration.py`.
+
+### Resolution scale for G-buffer passes (2026-11-26, Round 8's scale, stage 2)
+
+A deferred renderer's G-buffer pass stayed at 1x at every Resolution scale: integer colour targets were refused, NVN's `IMAGE` flag (intent only) refused the
+rest, and a lighting shader reading the G-buffer beside unscaled textures sent it back (the one-factor `render_scale` rule). Now integer colour scales with
+nearest blits, a real shader-image binding (not the flag) keeps an image at 1x, and each shader's SPIR-V gives the texture of each `render_scale` entry, so each
+gets its own factor; a scaled image a shader fetches by pixel through no helper goes back to 1x. Found on Trails in the Sky 1st Chapter.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka.h` | 4 | `vka_img.stor_bound`; `vka_shader.rs_nraw`/`rs_raw`/`rs_nix`/`rs_ix`; `RS_WHY_RAW`; `vka_rs_stat.no_said`; `vka_rs_sh[4]` | `PEANUTS` / inside `PEANUTS begin`/`end` |
+| `dm/gfx/vk_android/vka_tex.c` | 5 | `rs_storage_bind_locked` and its two callers (`write_tex`, `id_view`); `DM_VK_SAMP_ANISO` / `DM_VK_SAMP_LOD0` in `sampler_of` (diagnostics) | `PEANUTS` |
+| `dm/gfx/vk_android/vka_draw.c` | 2 | `rs_fetch_fix`: per-entry factors and the raw-fetch check; `rs_support` writes them | `PEANUTS` / inside `PEANUTS begin`/`end` |
+| `dm/gfx/vk_android/vka_shader.c` | 1 | `rs_scan`: the texture map and raw bindings (`vkrs_spv_index_map_raw`) | inside `PEANUTS begin`/`end` |
+| `docs/reference/rendering.md` | 1 | "Resolution scale kept a G-buffer pass at 1x (Android)" | `(PEANUTS, Android)` |
+| `docs/env_switches.tsv` | 1 | `DM_VK_SAMP_ANISO`, `DM_VK_SAMP_LOD0` | `PEANUTS` in the meaning |
+
+Peanuts' own files, no marker: `dm/gfx/vk_android/vka_resscale.h` (`vkrs_colour_kind`, `vkrs_blit_linear`, `vkrs_spv_index_map_raw`), `vka_resscale.inc`
+(the eligibility rules, the refusal log, `raw fetch`), `dm/host/tests/t_android_resscale.c` (the format rules, the map and the raw reads on hand-made SPIR-V),
+and the game's note. Upstream candidate: the whole stage, with Round 8's scale itself.

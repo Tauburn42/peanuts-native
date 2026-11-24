@@ -3294,6 +3294,13 @@ static VkSampler sampler_of(const samp_par *p) {
     if ((uint32_t)g_nsamp >= V.props.limits.maxSamplerAllocationCount) { VRED_ONCE("guest sampler cache reached the device sampler limit (%u)", V.props.limits.maxSamplerAllocationCount); return VK_NULL_HANDLE; }
     int mip = p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST;
     float aniso = p->aniso > 1 ? (p->aniso < V.props.limits.maxSamplerAnisotropy ? p->aniso : V.props.limits.maxSamplerAnisotropy) : 1;
+    // PEANUTS: diagnostic switches (read when a sampler is made, so from the start): DM_VK_SAMP_ANISO=<n> gives every mipmapped sampler at least n-times anisotropic filtering
+    // (the device's limit at most); DM_VK_SAMP_LOD0=1 pins every sampler to its view's first level (maxLod 0), so a picture that changes with it points at the lower levels'
+    // content. Neither is a fix: they tell texture filtering from texture data
+    static int diag_aniso = -1, diag_lod0 = -1;
+    if (diag_aniso < 0) { diag_aniso = (int)VKA_ENV("DM_VK_SAMP_ANISO", 0); diag_lod0 = (int)VKA_ENV("DM_VK_SAMP_LOD0", 0);
+                          if (diag_aniso > 1 || diag_lod0) VRED("sampler diagnostics on: DM_VK_SAMP_ANISO=%d DM_VK_SAMP_LOD0=%d (not for play)", diag_aniso, diag_lod0); }
+    if (diag_aniso > 1 && mip && aniso < diag_aniso) aniso = diag_aniso < V.props.limits.maxSamplerAnisotropy ? (float)diag_aniso : V.props.limits.maxSamplerAnisotropy;
     float bias = p->lod_bias, bl = V.props.limits.maxSamplerLodBias; if (bias > bl) bias = bl; if (bias < -bl) bias = -bl;
     int white = p->border[0] > 0.5f && p->border[3] > 0.5f, opaque = p->border[3] > 0.5f;
     VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -3303,7 +3310,7 @@ static VkSampler sampler_of(const samp_par *p) {
         .addressModeU = wrap(p->ws), .addressModeV = wrap(p->wt), .addressModeW = wrap(p->wr), .mipLodBias = bias,
         .anisotropyEnable = aniso > 1, .maxAnisotropy = aniso, .compareEnable = p->cmp_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE,
         .compareOp = p->cmp_func >= 1 && p->cmp_func <= 8 ? (VkCompareOp)(p->cmp_func - 1) : VK_COMPARE_OP_NEVER,
-        .minLod = p->lod_min, .maxLod = mip ? p->lod_max : (p->lod_min < 0.25f ? 0.25f : p->lod_min),
+        .minLod = diag_lod0 ? 0.0f : p->lod_min, .maxLod = diag_lod0 ? 0.0f : mip ? p->lod_max : (p->lod_min < 0.25f ? 0.25f : p->lod_min),   // PEANUTS: diag_lod0
         .borderColor = white ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : opaque ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
     // Reduction: a filtered sample takes the min or max of the texels it covers instead of their weighted average (NVN 1 min, 2 max: Vulkan's own numbers).
     // samplerFilterMinmax guarantees it for the depth formats and R32_SFLOAT among others (Vulkan 1.2, "Required Format Support"), the formats depth pyramids use
