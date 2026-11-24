@@ -343,7 +343,7 @@ typedef struct vka_img {
 extern uint32_t vka_rs_q;   // the factor in quarters (VKRS_ONE = 1x: off), set once by vka_rs_init before anything is replayed
 static inline int vka_rs_on(void) { return vka_rs_q != VKRS_ONE; }
 // Why a scaled image went back to 1x (counted; the first 16 of each logged)
-enum { RS_WHY_PASS_MIX, RS_WHY_B2T, RS_WHY_T2B, RS_WHY_STORAGE, RS_WHY_COPY_KIND, RS_WHY_RESOLVE, RS_WHY_FETCH_MIX, RS_WHY_STANDIN, RS_WHY_UPLOAD, RS_WHY_N };
+enum { RS_WHY_PASS_MIX, RS_WHY_B2T, RS_WHY_T2B, RS_WHY_STORAGE, RS_WHY_COPY_KIND, RS_WHY_RESOLVE, RS_WHY_FETCH_MIX, RS_WHY_STANDIN, RS_WHY_UPLOAD, RS_WHY_RAW, RS_WHY_N };
 // The counts of the `res scale:` statistics line (written by the recording thread, or under the texture cache's lock; read for the line without either)
 typedef struct {
     uint64_t up, up_no_mem, busy, down[RS_WHY_N];   // images scaled; not scaled for their size; a change put off because a holder read the image; scaled down, by reason
@@ -521,6 +521,8 @@ typedef struct vka_shader {
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
     uint8_t rs_fetch;                   // PEANUTS: it reads the support buffer's render_scale[1 + i] (a fetch by pixel or a size query of a 2D texture: vka_resscale.h vkrs_spv_scan), read only while DM_RES_SCALE is on
+    uint8_t rs_nraw;                    // PEANUTS: set 0 bindings it reads by pixel through no scale helper (vka_resscale.h vkrs_spv_index_map_raw): their number in rs_raw, 255 = more than fit (every plain 2D texture counts)
+    uint16_t rs_raw[8];
     int8_t rs_nix;                      // PEANUTS: its scale entries' textures (vka_resscale.h vkrs_spv_index_map): the number of rs_ix pairs, -1 when they cannot be told (one factor for all)
     struct { uint16_t binding; uint8_t index; } rs_ix[24];   // PEANUTS: binding in set 0 → render_scale[1 + index]
 } vka_shader;

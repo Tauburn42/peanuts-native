@@ -211,6 +211,27 @@ static void t_index_map(void) {
     CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 1) == -1, "more pairs than max: unknown");
     base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); m.w[3] = 150;   // ids past the bound (the sanitizers check nothing is read out of range)
     CHECK(vkrs_spv_index_map(m.w, m.n, 130, ix, 8) == -1, "ids past the bound: unknown");
+
+    // Reads by pixel through no helper (vkrs_spv_index_map_raw)
+    uint32_t raw[4]; int nr;
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); call_size(&m, V_TEX, C_0, 170);
+    n = vkrs_spv_index_map_raw(m.w, m.n, 130, ix, 8, raw, 4, &nr);
+    CHECK(n == 1 && nr == 0, "fetch and size query through the helpers: no raw binding (n %d, raw %d)", n, nr);
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); fetch(&m, T_PSIMG2D, V_T2, T_SIMG2D, T_IMG2D, 170);
+    n = vkrs_spv_index_map_raw(m.w, m.n, 130, ix, 8, raw, 4, &nr);
+    CHECK(n == 1 && nr == 1 && raw[0] == 9, "a fetch by a plain coordinate beside a helper fetch: binding 9 raw (n %d, raw %d)", n, nr);
+    base(&m, 130, 0); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, 160); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, 170);
+    n = vkrs_spv_index_map_raw(m.w, m.n, 130, ix, 8, raw, 4, &nr);
+    CHECK(n == 0 && nr == 1 && raw[0] == 7, "no helper at all, two raw fetches of one binding: listed once (n %d, raw %d)", n, nr);
+    base(&m, 130, 0); helper(&m, 0); op(&m, 61, 3, (uint32_t)T_SIMG2D, 160u, (uint32_t)V_T2); op(&m, 100, 3, (uint32_t)T_IMG2D, 161u, 160u); op(&m, 103, 4, (uint32_t)T_INT, 162u, 161u, (uint32_t)C_0);
+    n = vkrs_spv_index_map_raw(m.w, m.n, 130, ix, 8, raw, 4, &nr);
+    CHECK(nr == 0, "a size query through no helper is not a raw read (it scales with its pass): raw %d", nr);
+    base(&m, 130, 0); helper(&m, 0); call_fetch(&m, V_TEX, C_0, 1, 160); call_fetch(&m, V_T2, C_0, 1, 170); fetch(&m, T_PSIMG2D, V_T2, T_SIMG2D, T_IMG2D, 180);
+    n = vkrs_spv_index_map_raw(m.w, m.n, 130, ix, 8, raw, 4, &nr);
+    CHECK(n == -1 && nr == 1 && raw[0] == 9, "raw reads are told even when the map is not (n %d, raw %d)", n, nr);
+    base(&m, 130, 0); helper(&m, 0); fetch(&m, T_PSIMG2D, V_TEX, T_SIMG2D, T_IMG2D, 160); fetch(&m, T_PSIMG2D, V_T2, T_SIMG2D, T_IMG2D, 170);
+    vkrs_spv_index_map_raw(m.w, m.n, 130, ix, 8, raw, 1, &nr);
+    CHECK(nr == -1, "more raw bindings than fit: -1 (%d)", nr);
 }
 
 // Which format kinds count as colour (scaled when the device can blit them), and which change of scale is blitted linearly: integer colour is colour (a G-buffer's

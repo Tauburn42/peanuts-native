@@ -118,16 +118,22 @@ static inline unsigned vkrs_spv_scan(const uint32_t *w, size_t nw, uint32_t bind
 // own texture's factor, so a draw may fetch from scaled and unscaled textures together (a lighting pass reading a scaled G-buffer beside a lookup texture: Trails in the
 // Sky 1st Chapter); without it every entry gets one factor (vka_draw.c rs_fetch_fix). Returns the number of pairs written to out (0: no helper call), or -1 when the
 // module's entries cannot all be told: a helper call whose index is no constant or whose texture is not found this way, a binding with two indices or an index with two
-// bindings, more pairs than max. sup: the support buffer's binding in set 0
+// bindings, more pairs than max. sup: the support buffer's binding in set 0.
+// raw (may be NULL): the set 0 bindings the module fetches from or reads by pixel through no helper (an OpImageFetch / OpImageRead whose coordinate is not helper
+// results), up to rawmax, their number in *nraw (-1: more than rawmax). A scaled image bound there would be read at the texture's own pixels (vka_draw.c rs_fetch_fix
+// brings it back to 1x). A size query through no helper is not counted: it returns the scaled size, which is right for a shader that divides its own (unscaled)
+// gl_FragCoord by it and samples, as long as its pass is scaled with the texture (Trails in the Sky 1st Chapter: its depth downsample and an edge pass; counting them
+// sent the G-buffer back to 1x and the picture became a 1x scene drawn into 1.5x targets). Told even when the map is not (-1), unless the module is damaged
 typedef struct { uint32_t binding, index; } vkrs_ix;
 enum { VKRS_IX_MAX = 72 };   // render_scale[1 .. 72]
-static inline int vkrs_spv_index_map(const uint32_t *w, size_t nw, uint32_t sup, vkrs_ix *out, int max) {
+static inline int vkrs_spv_index_map_raw(const uint32_t *w, size_t nw, uint32_t sup, vkrs_ix *out, int max, uint32_t *raw, int rawmax, int *nraw) {
+    if (nraw) *nraw = 0;
     if (nw < 5 || w[0] != 0x07230203u || max < 0) return -1;
     uint32_t bound = w[3]; if (!bound || bound > (1u << 22)) return -1;
-    typedef struct { uint32_t def, cv, bind, pfn, coord_img; uint8_t isc, hasb, set1, pk, helper; } vkrs_d;   // def: the word of the instruction that makes the id (+1)
+    typedef struct { uint32_t def, cv, bind, pfn, coord_img; uint8_t isc, hasb, set1, pk, helper, hres, harg; } vkrs_d;   // hres / harg: a helper call's result / value   // def: the word of the instruction that makes the id (+1)
     vkrs_d *id = (vkrs_d *)calloc(bound, sizeof *id); if (!id) return -1;
     #define VKRS_OK(x) ((x) < bound)
-    int n = 0, bad = 0; uint32_t cur = 0; uint8_t k = 0;
+    int n = 0, bad = 0, mapbad = 0; uint32_t cur = 0; uint8_t k = 0;   // bad: a damaged module; mapbad: the map cannot be told
     // Pass 1: constants, decorations, definitions, function parameters, and the helpers (a function whose access chain into render_scale takes 1 + one of its parameters)
     for (size_t p = 5; p < nw;) {
         uint32_t op = w[p] & 0xffff, c = w[p] >> 16; const uint32_t *a = w + p + 1;
@@ -179,27 +185,49 @@ static inline int vkrs_spv_index_map(const uint32_t *w, size_t nw, uint32_t sup,
         if (op == 57 && c >= 4 && VKRS_OK(a[2]) && id[a[2]].helper) {
             uint32_t j = id[a[2]].helper - 1u;   // the index parameter
             if (!VKRS_OK(a[1])) { bad = 1; break; }   // (a result past the module's bound: a damaged module)
-            if (c < 4 + j + 1 || !VKRS_OK(a[3 + j]) || !id[a[3 + j]].isc || id[a[3 + j]].cv >= VKRS_IX_MAX) { bad = 1; break; }
+            id[a[1]].hres = 1; if (VKRS_OK(a[3])) id[a[3]].harg = 1;
+            if (mapbad) { p += c; continue; }
+            if (c < 4 + j + 1 || !VKRS_OK(a[3 + j]) || !id[a[3 + j]].isc || id[a[3 + j]].cv >= VKRS_IX_MAX) { mapbad = 1; p += c; continue; }
             uint32_t ix = id[a[3 + j]].cv, b = 0;
             if (id[a[1]].coord_img && id[a[1]].coord_img != UINT32_MAX) b = id[a[1]].coord_img;                      // a fetch helper: its result is a fetch's coordinate
             else if (!id[a[1]].coord_img && VKRS_OK(a[3]) && id[a[3]].def && (w[id[a[3]].def] & 0xffff) == 81) {     // a size helper: its value is a component of a size query
                 const uint32_t *y = w + id[a[3]].def;
                 if ((y[0] >> 16) >= 4 && VKRS_OK(y[3]) && id[y[3]].def) { const uint32_t *z = w + id[y[3]].def; uint32_t zo = z[0] & 0xffff; if ((zo == 103 || zo == 104) && (z[0] >> 16) >= 4) VKRS_TRACE(z[3], b); }
             }
-            if (!b) { bad = 1; break; }
+            if (!b) { mapbad = 1; p += c; continue; }
             int seen = 0;
             for (int i = 0; i < n; i++) {
                 if (out[i].binding == b - 1 && out[i].index == ix) { seen = 1; break; }
-                if (out[i].binding == b - 1 || out[i].index == ix) { bad = 1; break; }
+                if (out[i].binding == b - 1 || out[i].index == ix) { mapbad = 1; break; }
             }
-            if (bad) break;
-            if (!seen) { if (n == max) { bad = 1; break; } out[n++] = (vkrs_ix){b - 1, ix}; }
+            if (!mapbad && !seen) { if (n == max) mapbad = 1; else out[n++] = (vkrs_ix){b - 1, ix}; }
         }
         p += c;
     }
+    // Pass 4: the fetches and image reads by pixel through no helper
+    for (size_t p = 5; p < nw && !bad && raw && nraw && *nraw >= 0;) {
+        uint32_t op = w[p] & 0xffff, c = w[p] >> 16; const uint32_t *a = w + p + 1; uint32_t img = 0;
+        if ((op == 95 || op == 98) && c >= 5 && VKRS_OK(a[3])) {
+            int cov = id[a[3]].hres;
+            if (!cov && id[a[3]].def && (w[id[a[3]].def] & 0xffff) == 80) {   // a construct of helper results (and constants)
+                const uint32_t *y = w + id[a[3]].def; int any = 0, all = 1;
+                for (uint32_t j = 3; j < (y[0] >> 16); j++) { if (!VKRS_OK(y[j])) { all = 0; break; } if (id[y[j]].hres) any = 1; else if (!id[y[j]].isc) all = 0; }
+                cov = any && all;
+            }
+            if (!cov) img = a[2];
+        }
+        if (img) {
+            uint32_t b; VKRS_TRACE(img, b);
+            int seen = 0; for (int i = 0; i < *nraw; i++) if (raw[i] == b - 1) seen = 1;
+            if (b && !seen) { if (*nraw == rawmax) *nraw = -1; else raw[(*nraw)++] = b - 1; }
+        }
+        p += c;
+    }
+    if (bad && nraw) *nraw = 0;
     #undef VKRS_TRACE
     #undef VKRS_OK
     free(id);
-    return bad ? -1 : n;
+    return bad || mapbad ? -1 : n;
 }
+static inline int vkrs_spv_index_map(const uint32_t *w, size_t nw, uint32_t sup, vkrs_ix *out, int max) { return vkrs_spv_index_map_raw(w, nw, sup, out, max, NULL, 0, NULL); }
 #endif

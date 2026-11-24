@@ -1898,8 +1898,18 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
 // After make_images (every image exists), from the walk
 static void rs_fetch_fix(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
     for (int st = 0; st < VKA_NSTAGE; st++) {
-        const vka_shader *s = sh[st]; if (!s || !s->rs_fetch || (st == 1 && d->rast_discard)) continue;
+        const vka_shader *s = sh[st]; if (!s || (st == 1 && d->rast_discard)) continue;
         const vka_res *r = g_wk.r[st]; int n = g_wk.n[st], ns = 0, nu = 0, same = 1, mixed = 0; uint32_t w = 0, h = 0;
+        if (s->rs_nraw) {   // bindings it reads by pixel through no helper (vka_shader.rs_raw): a scaled image there would be read at the texture's own pixels, so it goes back to 1x for good
+            for (int ended = 0, i = 0; i < n; i++) {
+                if (r[i].what != VKA_R_TEX || !r[i].tid || (r[i].dim & (DMSH_VK_DIM_MASK | DMSH_VK_DIM_ARRAY | DMSH_VK_DIM_MS)) != 1) continue;
+                int k = 0; if (s->rs_nraw != 255) { while (k < s->rs_nraw && s->rs_raw[k] != r[i].binding) k++; if (k == s->rs_nraw) continue; }
+                vka_img *im = vka_tex_id_img(r[i].tid, g_cb); if (!im || !im->rsc) continue;
+                if (!ended) { vka_rp_end(); ended = 1; }
+                vka_rs_st.ctx_key = s->key; if (!vka_tex_rs_down(im, g_cb, RS_WHY_RAW)) vka_rs_st.skip++; vka_rs_st.ctx_key = 0;
+            }
+        }
+        if (!s->rs_fetch) continue;
         if (s->rs_nix >= 0) {   // the shader's texture map (vka_resscale.h vkrs_spv_index_map): each entry its own texture's factor, scaled and unscaled textures together
             for (int i = 0; i < n; i++) {
                 if (r[i].what != VKA_R_TEX || !r[i].tid || (r[i].dim & (DMSH_VK_DIM_MASK | DMSH_VK_DIM_ARRAY | DMSH_VK_DIM_MS)) != 1) continue;

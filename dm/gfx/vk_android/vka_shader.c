@@ -818,12 +818,15 @@ static void rs_scan(vka_shader *s, const vka_shlib *L, const dmsh_vk_entry *e, c
     for (uint32_t k = 0; k < e->bind_count; k++) if (s->b[k].kind == DMSH_VK_KIND_SUPPORT && s->b[k].set == DMSH_VK_SET_DRAW) bind = s->b[k].binding;
     unsigned fl = vkrs_spv_scan(w, nb / 4, bind);
     s->rs_fetch = (fl & VKRS_SPV_TEX) != 0;
-    s->rs_nix = -1;
-    if (s->rs_fetch) {   // which texture each entry is for: each gets its own factor (vka_draw.c rs_fetch_fix); bindings past 16 bits or more than 24 pairs keep one factor
-        vkrs_ix ix[24]; int n = vkrs_spv_index_map(w, nb / 4, bind, ix, 24), ok = n >= 0;
+    s->rs_nix = -1; s->rs_nraw = 0;
+    if (fl & (VKRS_SPV_TEX | VKRS_SPV_PIXEL)) {   // which texture each entry is for: each gets its own factor (vka_draw.c rs_fetch_fix); bindings past 16 bits or more than 24 pairs keep one factor.
+        // And the bindings it reads by pixel through no helper: a scaled image bound there is brought back to 1x
+        vkrs_ix ix[24]; uint32_t raw[8]; int nraw = 0; int n = vkrs_spv_index_map_raw(w, nb / 4, bind, ix, 24, raw, 8, &nraw), ok = s->rs_fetch && n >= 0;
+        if (nraw < 0) s->rs_nraw = 255;
+        else for (int i = 0; i < nraw; i++) { if (raw[i] > 0xffff) { s->rs_nraw = 255; break; } s->rs_raw[s->rs_nraw++] = (uint16_t)raw[i]; }
         for (int i = 0; ok && i < n; i++) ok = ix[i].binding <= 0xffff;
         if (ok) { for (int i = 0; i < n; i++) { s->rs_ix[i].binding = (uint16_t)ix[i].binding; s->rs_ix[i].index = (uint8_t)ix[i].index; } s->rs_nix = (int8_t)n; }
-        else if (atomic_fetch_add(&vka_rs_sh[3], 1) < 16)
+        else if (s->rs_fetch && atomic_fetch_add(&vka_rs_sh[3], 1) < 16)
             VLOG("res scale: %s shader %016llx: which texture each of its scale entries is for cannot be told: its fetched 2D textures take one factor (all scaled, or all at 1x)", stage_name(e->stage), (unsigned long long)s->key);
     }
     free(w);
